@@ -10,8 +10,11 @@ runs/
 build/
 result/
 onnx/
-*.pyc
 pretrained_model/
+.venv/
+venv/
+__pycache__/
+
 # 不忽略下面指定的文件类型
 !*.cpp
 !*.h
@@ -22,12 +25,30 @@ pretrained_model/
 !*.sh
 !*.npy
 !*.jpg
-!*.pt
-!*.npy
-!*.pth
 !*.png
 !*.md
 !*.txt
 !*.yaml
 !*.ttf
 !*.cu
+
+# 明确忽略虚拟环境、缓存、模型权重和大视频文件
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.pyo
+weights/
+*.pt
+*.pth
+*.onnx
+*.engine
+*.weights
+*.mp4
+*.avi
+*.mov
+*.mkv
+*.flv
+*.wmv
+*.webm
+result/
