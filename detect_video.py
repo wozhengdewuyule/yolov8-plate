@@ -1,8 +1,10 @@
 import argparse
 from collections import Counter, deque
+import ctypes
 from dataclasses import dataclass, field
 import os
 from pathlib import Path
+import sys
 import time
 from typing import Dict, List, Optional, Tuple
 
@@ -362,7 +364,9 @@ def draw_frame_overlays(
     recent_confirmed: deque,
     show_unconfirmed: bool = True,
 ) -> np.ndarray:
+    """在原始高清帧上直接绘制车牌框、识别结果和 FPS 信息，不对原帧做缩小。"""
     h, w = frame.shape[:2]
+    base_thickness = max(2, int(round(h / 360.0)))
     text_tasks: List[Tuple[str, int, int, Tuple[int, int, int]]] = []
 
     for res in results:
@@ -379,19 +383,19 @@ def draw_frame_overlays(
             label = f"{res['plate_no']} {plate_color}{plate_type_str}"
             bg_bgr = box_bgr
             text_rgb = (0, 0, 0) if plate_color in ("黄色", "白色") else (255, 255, 255)
-            thickness = 3
+            thickness = base_thickness + 1
         else:
             box_bgr = (0, 165, 255)  # 橙色表示仍在多帧稳定确认中
             raw_no = res["plate_no"] or "..."
             label = f"{raw_no} ({res['vote_count']}/{res['confirm_target']})"
             bg_bgr = (40, 40, 40)
             text_rgb = (255, 200, 80)
-            thickness = 2
+            thickness = base_thickness
 
-        cv2.rectangle(frame, (x1, y1), (x2, y2), box_bgr, thickness)
+        cv2.rectangle(frame, (x1, y1), (x2, y2), box_bgr, thickness, cv2.LINE_AA)
 
         tw, th = renderer.measure(label)
-        pad_x, pad_y = 6, 4
+        pad_x, pad_y = 8, 5
         box_w = tw + pad_x * 2
         box_h = th + pad_y * 2
 
@@ -403,31 +407,112 @@ def draw_frame_overlays(
         cv2.rectangle(frame, (tx, ty), (tx + box_w, ty + box_h), bg_bgr, cv2.FILLED)
         text_tasks.append((label, tx + pad_x, ty + pad_y - 2, text_rgb))
 
-    # 左上角 HUD：FPS + 设备 + 最近确认车牌
-    hud_lines = [f"FPS: {fps:5.1f} | Device: {device_label}"]
+    # 左上角 HUD：FPS + 设备 + 原画分辨率 + 最近确认车牌
+    hud_lines = [f"FPS: {fps:5.1f} | {device_label} | {w}x{h}"]
     if recent_confirmed:
         hud_lines.append("已确认: " + "  ".join(list(recent_confirmed)[-3:]))
 
-    hud_w = max(renderer.measure(line)[0] for line in hud_lines) + 20
-    hud_h = len(hud_lines) * (renderer.font_size + 8) + 12
-    overlay = frame.copy()
-    cv2.rectangle(overlay, (10, 10), (10 + hud_w, 10 + hud_h), (20, 20, 20), cv2.FILLED)
-    cv2.addWeighted(overlay, 0.65, frame, 0.35, 0, frame)
+    hud_w = max(renderer.measure(line)[0] for line in hud_lines) + 24
+    hud_h = len(hud_lines) * (renderer.font_size + 8) + 14
+    hx1, hy1 = 10, 10
+    hx2, hy2 = min(w, hx1 + hud_w), min(h, hy1 + hud_h)
+    if hx2 > hx1 and hy2 > hy1:
+        roi = frame[hy1:hy2, hx1:hx2]
+        bg = np.full_like(roi, (20, 20, 20))
+        cv2.addWeighted(bg, 0.65, roi, 0.35, 0, roi)
 
     for idx, line in enumerate(hud_lines):
         color = (0, 255, 120) if idx == 0 else (255, 255, 255)
-        text_tasks.append((line, 20, 16 + idx * (renderer.font_size + 8), color))
+        text_tasks.append((line, 22, 16 + idx * (renderer.font_size + 8), color))
 
     return renderer.draw_labels(frame, text_tasks)
 
 
-def open_video_source(source: str) -> Tuple[cv2.VideoCapture, bool]:
+def enable_windows_dpi_awareness() -> None:
+    """开启 Windows Per-Monitor DPI 感知，避免系统高分屏缩放导致 OpenCV 窗口被裁切或模糊。"""
+    if sys.platform != "win32":
+        return
+    try:
+        # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
+        ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
+
+def get_screen_size() -> Tuple[int, int]:
+    """获取当前主屏幕物理分辨率（宽, 高）。"""
+    if sys.platform == "win32":
+        try:
+            user32 = ctypes.windll.user32
+            sw = int(user32.GetSystemMetrics(0))
+            sh = int(user32.GetSystemMetrics(1))
+            if sw > 0 and sh > 0:
+                return sw, sh
+        except Exception:
+            pass
+    return 1920, 1080
+
+
+def compute_fit_window_geometry(
+    frame_w: int, frame_h: int, screen_w: int, screen_h: int, margin_ratio: float = 0.86
+) -> Tuple[int, int, int, int]:
+    """计算等比自适应屏幕且居中显示的窗口尺寸与位置，保证完整显示不越界。"""
+    max_w = max(320, int(screen_w * margin_ratio))
+    max_h = max(240, int(screen_h * margin_ratio))
+    scale = min(1.0, max_w / max(1, frame_w), max_h / max(1, frame_h))
+    win_w = max(320, int(round(frame_w * scale)))
+    win_h = max(240, int(round(frame_h * scale)))
+    pos_x = max(0, (screen_w - win_w) // 2)
+    pos_y = max(0, (screen_h - win_h) // 2)
+    return win_w, win_h, pos_x, pos_y
+
+
+def setup_display_window(
+    window_name: str,
+    frame_w: int,
+    frame_h: int,
+    fullscreen: bool,
+) -> Tuple[int, int, int, int]:
+    """创建可自由缩放的预览窗口，按原比例自适应屏幕并设置初始窗口/全屏状态。"""
+    cv2.namedWindow(window_name, cv2.WINDOW_NORMAL | cv2.WINDOW_KEEPRATIO)
+    screen_w, screen_h = get_screen_size()
+    win_geom = compute_fit_window_geometry(frame_w, frame_h, screen_w, screen_h)
+    apply_window_mode(window_name, fullscreen, win_geom)
+    return win_geom
+
+
+def apply_window_mode(
+    window_name: str, fullscreen: bool, win_geom: Tuple[int, int, int, int]
+) -> None:
+    """在全屏模式与自适应窗口模式之间切换。"""
+    if fullscreen:
+        cv2.setWindowProperty(window_name, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
+    else:
+        win_w, win_h, pos_x, pos_y = win_geom
+        cv2.setWindowProperty(window_name, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_NORMAL)
+        cv2.resizeWindow(window_name, win_w, win_h)
+        cv2.moveWindow(window_name, pos_x, pos_y)
+
+
+def open_video_source(
+    source: str, cam_width: int = 1280, cam_height: int = 720
+) -> Tuple[cv2.VideoCapture, bool]:
     """打开本地视频文件、RTSP 流或本机摄像头（数字索引如 0）。"""
     if source.isdigit():
         cam_idx = int(source)
         cap = cv2.VideoCapture(cam_idx, cv2.CAP_DSHOW)
         if not cap.isOpened():
             cap = cv2.VideoCapture(cam_idx)
+        if cap.isOpened():
+            # 避免 OpenCV 在 Windows 上默认以 640x480 模糊分辨率打开摄像头
+            cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+            if cam_width > 0:
+                cap.set(cv2.CAP_PROP_FRAME_WIDTH, cam_width)
+            if cam_height > 0:
+                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, cam_height)
         return cap, True
     cap = cv2.VideoCapture(source)
     return cap, False
@@ -486,6 +571,23 @@ def parse_args() -> argparse.Namespace:
         help="仅显示已通过多帧投票确认的车牌，隐藏识别中的候选框",
     )
     parser.add_argument(
+        "--fullscreen",
+        action="store_true",
+        help="启动时直接全屏显示预览窗口（播放中也可随时按 f 键切换）",
+    )
+    parser.add_argument(
+        "--cam_width",
+        type=int,
+        default=1280,
+        help="摄像头请求采集宽度（仅对摄像头输入生效，默认 1280，设为 0 使用驱动默认）",
+    )
+    parser.add_argument(
+        "--cam_height",
+        type=int,
+        default=720,
+        help="摄像头请求采集高度（仅对摄像头输入生效，默认 720，设为 0 使用驱动默认）",
+    )
+    parser.add_argument(
         "--no_show",
         action="store_true",
         help="无窗口模式（用于后台批量处理视频或自动化测试）",
@@ -501,6 +603,9 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    if not args.no_show:
+        enable_windows_dpi_awareness()
+
     device = select_device(args.device)
     device_label = device.type.upper()
     if device.type == "cuda":
@@ -521,39 +626,36 @@ def main() -> None:
         _ = plate_rec_model(dummy_rec)
     sync_device(device)
 
-    cap, is_camera = open_video_source(args.source)
+    cap, is_camera = open_video_source(
+        args.source, cam_width=args.cam_width, cam_height=args.cam_height
+    )
     if not cap.isOpened():
         raise RuntimeError(f"无法打开视频源: {args.source}")
 
     writer = None
-    if args.output:
-        out_path = Path(args.output)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        src_fps = cap.get(cv2.CAP_PROP_FPS)
-        if not src_fps or src_fps <= 1.0 or src_fps > 120.0:
-            src_fps = 25.0
-        frame_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-        frame_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-        writer = cv2.VideoWriter(str(out_path), fourcc, src_fps, (frame_w, frame_h))
-        print(f"[INFO] 标注视频将保存至: {out_path}")
+    src_fps = cap.get(cv2.CAP_PROP_FPS)
+    if not src_fps or src_fps <= 1.0 or src_fps > 120.0:
+        src_fps = 25.0
 
     tracker = PlateStabilityTracker(
         confirm_frames=args.confirm_frames,
         vote_window=args.vote_window,
     )
-    renderer = ChineseTextRenderer(font_path="fonts/platech.ttf", font_size=22)
+    renderer: Optional[ChineseTextRenderer] = None
     recent_confirmed: deque = deque(maxlen=10)
 
     print(
         f"[INFO] 开始视频流推理 (source={args.source}, confirm_frames={args.confirm_frames}/{args.vote_window})。"
-        + ("按 'q' 或 'ESC' 退出。" if not args.no_show else "")
+        + ("按 'f' 切换全屏/窗口，按 'q' 或 'ESC' 退出。" if not args.no_show else "")
     )
 
     frame_count = 0
     ema_fps = 0.0
     total_infer_time = 0.0
-    window_name = "YOLOv8 License Plate Recognition (Press Q/ESC to Quit)"
+    window_name = "YOLOv8 License Plate Recognition (F: Fullscreen | Q/ESC: Quit)"
+    window_initialized = False
+    is_fullscreen = bool(args.fullscreen)
+    win_geom: Tuple[int, int, int, int] = (1280, 720, 100, 100)
 
     try:
         while True:
@@ -563,7 +665,25 @@ def main() -> None:
                     print("[WARN] 摄像头读取帧失败，正在退出...")
                 break
 
+            frame_h, frame_w = frame.shape[:2]
+            if renderer is None:
+                font_size = max(22, min(48, int(round(frame_h * 0.028))))
+                renderer = ChineseTextRenderer(font_path="fonts/platech.ttf", font_size=font_size)
+                print(f"[INFO] 视频源原始分辨率: {frame_w}x{frame_h}（原画质渲染，不缩小预览/导出帧）")
+
+            if args.output and writer is None:
+                out_path = Path(args.output)
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+                writer = cv2.VideoWriter(str(out_path), fourcc, src_fps, (frame_w, frame_h))
+                print(f"[INFO] 标注视频将按原画质 {frame_w}x{frame_h} 保存至: {out_path}")
+
+            if not args.no_show and not window_initialized:
+                win_geom = setup_display_window(window_name, frame_w, frame_h, is_fullscreen)
+                window_initialized = True
+
             t0 = time.perf_counter()
+            # 推理内部仅对临时副本做 letter_box 缩放，原高清帧 frame 保持原分辨率不变
             detections = detect_and_recognize_frame(
                 frame=frame,
                 detect_model=detect_model,
@@ -609,6 +729,11 @@ def main() -> None:
                 cv2.imshow(window_name, vis_frame)
                 key = cv2.waitKey(1) & 0xFF
                 if key in (ord("q"), ord("Q"), 27):
+                    break
+                if key in (ord("f"), ord("F")):
+                    is_fullscreen = not is_fullscreen
+                    apply_window_mode(window_name, is_fullscreen, win_geom)
+                if cv2.getWindowProperty(window_name, cv2.WND_PROP_VISIBLE) < 1:
                     break
 
             if args.max_frames > 0 and frame_count >= args.max_frames:
